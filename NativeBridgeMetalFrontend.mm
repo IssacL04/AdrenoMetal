@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <cmath>
 #include <atomic>
+#include <optional>
 #include <mutex>
 #include <pthread.h>
 #include <functional>
@@ -45,8 +46,10 @@
 #include <sys/stat.h>
 #include "bridge/NativeMetalObjects.h"
 #include "SharedShaderCache.h"
+#include "QueuePriority.h"
 #include "NativeBridgeMetalFrontend.h"
 #include "NativeGpuTrace.h"
+#include "NativeGpuLatency.h"
 
 extern "C" void sys_dcache_flush(void *start, size_t length);
 
@@ -60,6 +63,7 @@ template<typename... T> static void frameEvent(uint32_t event,T... args) {
  if(!frameTraceOn() || !gFrameTransport)return;
  NativeGpuTraceRecord rec{};rec.event=event;const uint64_t values[]={uint64_t(args)...};
  static_assert(sizeof...(args)<=12,"frame event fields");
+ if(!native_gpu_latency_event(event,values,sizeof...(args)))return;
  memcpy(rec.value,values,sizeof(values));
  if(!gFrameTransport(NativeGpuTraceMethod,&rec,sizeof(rec)))++gFrameLost;
  else if(uint64_t lost=gFrameLost.exchange(0)) {
@@ -67,7 +71,8 @@ template<typename... T> static void frameEvent(uint32_t event,T... args) {
   if(!gFrameTransport(NativeGpuTraceMethod,&dropped,sizeof(dropped)))gFrameLost+=lost;
  }
 }
-static void frameRuntime(uint32_t event,uint64_t id,uint64_t a,uint64_t b){frameEvent(event,id,a,b);}
+static void traceRuntimeWide(uint64_t,uint32_t,uint32_t);
+static void frameRuntime(uint32_t event,uint64_t id,uint64_t a,uint64_t b){if(event==39 && !native_gpu_latency_stage((uint32_t)a))return;if(event==39 && a>=40)traceRuntimeWide(id,(uint32_t)a,(uint32_t)b);frameEvent(event,id,a,b);}
 static void frameText(uint32_t event,const char *text) {
  if(!frameTraceOn() || !gFrameTransport || !text)return;
  NativeGpuTraceRecord rec{};rec.event=event;strlcpy((char *)rec.value,text,sizeof(rec.value));
@@ -234,7 +239,9 @@ struct SlowPass {
 static SlowPass gSlowPass;
 // What this process's queues asked for with setGPUPriority:/setBackgroundGPUPriority: and how many of those reached the driver.
 static std::atomic<uint32_t> gAskFg{0xffffffffu},gAskBg{0xffffffffu},gAskCount{0},gAskSent{0};
-static void nbForwardPriority(uint32_t foreground,uint32_t background);
+static bool nbForwardPriority(uint32_t foreground,uint32_t background);
+static NBQueuePriorities gQueuePriorities;
+static std::mutex gPriorityLock;
 // Every diagnostic of this process (the frame trace, the sampler, Turnip's pass stamps and submission ring, the runtime's stage ring) runs only
 // with SHENG_DIAG set, which the plugin sets from the boot argument sheng-diag=1 before the device opens (NativeAdrenoMetalPlugin.mm).
 static bool diagOn() {static const bool on=getenv("SHENG_DIAG")!=nullptr;return on;}
@@ -247,10 +254,94 @@ static uint32_t threadIdLow() {uint64_t id=0;pthread_threadid_np(NULL,&id);retur
 static bool traceWanted() {static const bool on=diagOn() && !strcmp(getprogname(),"backboardd");return on;}
 static void tracePush(const TraceRec &rec) {
  if(!traceWanted())return;
+ if(rec.type==12 && (rec.a>=40 || !native_gpu_latency_stage(rec.a)))return;
+ if(rec.type==9 || rec.type==10 || rec.type==11)return;
  const uint32_t at=gTraceHead.fetch_add(1);
  gTrace[at%16384]=rec;
  gTrace[at%16384].idx=rec.type==1?rec.idx:at;
 }
+// The runtime's compact stage ring has a 16-bit argument. Keep memory sizes and
+// handle halves directly from its full-width diagnostic hook in the file.
+static void traceRuntimeWide(uint64_t id,uint32_t stage,uint32_t argument) {
+ TraceRec rec{};rec.type=22;rec.t0=nowUs();rec.t1=id;rec.a=stage;rec.b=argument;tracePush(rec);
+}
+static thread_local uint64_t tEncodeBatchId;
+static void traceThread(uint32_t role) {
+ if(!diagOn())return;
+ uint64_t tid=0;pthread_threadid_np(nullptr,&tid);
+ static std::atomic<uint64_t> seen[128];const uint64_t key=(tid<<2)|role;
+ for(auto &slot:seen) {
+  uint64_t value=slot.load();if(value==key)return;
+  if(!value && slot.compare_exchange_strong(value,key)) {
+   char name[32]={};pthread_getname_np(pthread_self(),name,sizeof name);uint64_t words[4]={};memcpy(words,name,sizeof name);
+   frameEvent(63,tid,role,words[0],words[1],words[2],words[3]);return;
+  }
+ }
+}
+// Types 14/15 persist CPU-side phases beside runtime stages in frames.trace.
+static void frontStage(uint64_t command,uint64_t commit,uint32_t phase,uint64_t bytes=0,uint32_t surfaces=0) {
+ if(!diagOn())return;
+ uint64_t tid=0;pthread_threadid_np(nullptr,&tid);
+ TraceRec rec={};rec.type=15;rec.t0=nowUs();rec.t1=command;rec.t2=commit;rec.t3=tEncodeBatchId;
+ rec.a=phase;rec.b=(uint32_t)tid;rec.c=surfaces;rec.d=(uint32_t)(bytes>>10);tracePush(rec);
+ frameEvent(62,command,commit,phase,tEncodeBatchId,tid,surfaces,bytes);
+}
+static void batchStage(uint64_t batch,uint32_t phase,uint64_t queuedUs,uint32_t tasks,uint32_t depth) {
+ if(!diagOn())return;
+ TraceRec rec={};rec.type=14;rec.t0=nowUs();rec.t1=batch;rec.t2=queuedUs;rec.a=phase;rec.b=tasks;rec.c=depth;rec.tid=threadIdLow();tracePush(rec);
+ frameEvent(61,batch,phase,queuedUs,tasks,depth,rec.tid);
+}
+static thread_local uint64_t tDetailCommand;
+static thread_local uint64_t tDispatchItem;
+static std::atomic<uint64_t> gDetailSequence{0};
+static uint64_t blockInvoke(id block) {
+ if(!block)return 0;
+ uintptr_t function=0;memcpy(&function,(const char *)(__bridge const void *)block+16,sizeof function);return function;
+}
+static void detailDefinition(uint64_t key,const char *label) {
+ static std::atomic<uint64_t> seen[1024];
+ if(!key || !label)return;
+ for(auto &slot:seen) {
+  uint64_t old=slot.load(std::memory_order_relaxed);if(old==key)return;
+  if(!old && slot.compare_exchange_strong(old,key)) {
+   char text[64]={};strncpy(text,label,sizeof text-1);
+   for(unsigned part=0;part<2;++part) {
+    uint64_t words[4]={};memcpy(words,text+part*32,32);frameEvent(67,key,part,words[0],words[1],words[2],words[3]);
+    TraceRec rec{};rec.type=19;rec.t0=key;rec.a=part;memcpy(&rec.t1,words,24);memcpy(&rec.b,(char *)words+24,8);tracePush(rec);
+   }
+   return;
+  }
+ }
+}
+static void detailPoint(uint64_t id,uint32_t kind,uint32_t phase,uint64_t command,uint64_t object,uint64_t function,
+                        uint64_t began,uint64_t parent,uint64_t queued,uint32_t line=0,uint64_t ended=0) {
+ const uint64_t now=ended?ended:nowUs();
+ uint64_t tid=0;pthread_threadid_np(nullptr,&tid);
+ TraceRec rec{};rec.type=17;rec.t0=now;rec.t1=id;rec.t2=command;rec.t3=object;
+ rec.a=kind|(phase<<16);rec.b=(uint32_t)tid;rec.c=(uint32_t)function;rec.d=(uint32_t)(function>>32);
+ rec.cpu0=(uint32_t)(began?now-began:0);rec.cpu1=line;tracePush(rec);
+ if(phase!=1) {
+  TraceRec link{};link.type=18;link.t0=now;link.t1=id;link.t2=parent;link.t3=queued;
+  link.a=(uint32_t)began;link.b=(uint32_t)(began>>32);tracePush(link);
+ }
+ frameEvent(64,id,kind,phase,command,object,function,parent,tid,began,began?now-began:0,line,queued);
+}
+struct DetailCommandScope {
+ uint64_t previous;
+ explicit DetailCommandScope(uint64_t command):previous(tDetailCommand){tDetailCommand=command;}
+ ~DetailCommandScope(){tDetailCommand=previous;}
+};
+struct DetailSpan {
+ uint64_t id=0,began=0,command=0,object=0,function=0,parent=0;uint32_t kind=0;bool announced=false;
+ DetailSpan(uint32_t k,uint64_t o,uint64_t f=0,bool announce=false):object(o),function(f),kind(k),announced(announce) {
+  if(!diagOn())return;
+  id=++gDetailSequence;began=nowUs();command=tDetailCommand;parent=tDispatchItem;
+  if(announce){detailPoint(id,kind,1,command,object,function,0,parent,0);began=nowUs();}
+ }
+ ~DetailSpan(){if(id){uint64_t end=nowUs();if(announced || end-began>=250)detailPoint(id,kind,2,command,object,function,began,parent,0,0,end);}}
+};
+static uint64_t encodeCommandOf(id);
+#include "NativeMetalDispatchTrace.h"
 static void traceStartWriter();
 // type 5 swap served by the scanout client: {idx, t0 offer arrived, t1 GPU copy returned, t2 swap completed, a sequence, b result}
 extern "C" void NBTraceSwap(uint64_t offered,uint64_t copied,uint64_t completed,uint32_t sequence,uint32_t result) {
@@ -263,117 +354,6 @@ static void traceNote(uint32_t tid) {
  TraceRec rec={};rec.type=4;rec.tid=tid;pthread_getname_np(pthread_self(),(char *)&rec.t0,24);tracePush(rec);
 }
 
-// ---- sampler: where the render thread's CPU goes, inside a command buffer's window (creation to commit) and between windows ----
-// A thread suspends the render thread every 2 ms and keeps the program counter plus the frame-pointer chain in a ring (no allocation, no locks: the
-// suspended thread may hold any). The writer thread resolves the addresses with dladdr and puts the samples into the frame trace (types 9 and 10,
-// below); the leaf and inclusive histograms inside windows and in the gaps between windows (the time the render thread spends on something other
-// than encoding) are built offline. Suspending the render thread every 2 ms delays its frames (half of the render server's busiest-thread samples
-// in untagged-3f2bd680 were this thread), so it runs only with sheng-diag=1 and sheng-gpu-sample=1 both on the kernel command line.
-static std::atomic<mach_port_t> gSampleThread{0};
-static std::atomic<uint64_t> gSampleTop{0};
-struct StackSample {uint64_t frames[8];uint64_t us;uint32_t gap;};
-static std::atomic<bool> gSampleInWindow{false};
-static bool samplerWanted() {
- static const bool wanted=[]{
-  if(!diagOn())return false;
-  char args[1100]={};size_t size=sizeof args-1;
-  return !sysctlbyname("kern.bootargs",args,&size,NULL,0) && strstr(args,"sheng-gpu-sample=1");
- }();
- return wanted;
-}
-static StackSample gSamples[8192];
-static std::atomic<uint32_t> gSampleHead{0};
-static std::atomic<bool> gSamplerStarted{false};
-static void sampleWindowOpen() {
- if(!samplerWanted())return;
- char name[32]={};pthread_getname_np(pthread_self(),name,sizeof name);
- if(strncmp(name,"com.apple.coreanimation",23))return;
- gSampleInWindow.store(true);
- gSampleTop.store((uint64_t)pthread_get_stackaddr_np(pthread_self()));
- gSampleThread.store(pthread_mach_thread_np(pthread_self()));
- if(!gSamplerStarted.exchange(true))std::thread([]{
-  pthread_setname_np("frame-sampler");
-  for(;;) {
-   usleep(2000);
-   const mach_port_t port=gSampleThread.load();
-   if(!port)continue;
-   if(thread_suspend(port)!=KERN_SUCCESS)continue;
-   arm_thread_state64_t state;mach_msg_type_number_t count=ARM_THREAD_STATE64_COUNT;
-   StackSample sample={};
-   if(thread_get_state(port,ARM_THREAD_STATE64,(thread_state_t)&state,&count)==KERN_SUCCESS) {
-    const uint64_t mask=0x0000007fffffffffull,top=gSampleTop.load();
-    const uint64_t sp=arm_thread_state64_get_sp(state);
-    unsigned n=0;
-    sample.frames[n++]=arm_thread_state64_get_pc(state)&mask;
-    sample.frames[n++]=arm_thread_state64_get_lr(state)&mask;
-    uint64_t fp=arm_thread_state64_get_fp(state)&mask;
-    while(n<8 && fp>=sp && fp+16<=top && !(fp&15)) {
-     const uint64_t *record=(const uint64_t *)fp;
-     sample.frames[n++]=record[1]&mask;
-     const uint64_t next=record[0]&mask;
-     if(next<=fp)break;
-     fp=next;
-    }
-   }
-   thread_resume(port);
-   sample.gap=gSampleInWindow.load()?0:1;
-   sample.us=nowUs();
-   if(sample.frames[0])gSamples[gSampleHead.fetch_add(1)%8192]=sample;
-  }
- }).detach();
-}
-static void sampleWindowClose() {
- if(gSampleThread.load()==pthread_mach_thread_np(pthread_self()))gSampleInWindow.store(false);   // the thread stays sampled: its gaps are the data
-}
-// The writer thread turns the ring's samples into trace records: type 10 names a function the first time a sample holds it {a id, the name (image`symbol,
-// 60 characters) in t0..t3 and b..tid2}, type 9 is one sample {t0 nowUs() when it was taken, t1 1 when it fell between two windows, a..d the eight frames as
-// 16-bit function ids, pc first, 0 = no frame}. The offline reader (local-tools/blue-block/prof.py) rebuilds the leaf and inclusive histograms for the
-// windows and the gaps from them.
-// Type 11 is Turnip's counters for the copies that need a row-by-row path (tu_copy_row_stats), written when they change {t0 nowUs(), t1 buffer to image copies |
-// image to buffer copies << 32, t2 how many of each were split per row (same packing), t3 rows of the split buffer to image copies, a rows of the split image to buffer
-// copies, b rows of the largest split copy, c its pitch in bytes, d its VkFormat, tid its width, cpu0 its height}.
-static void emitDefinition(uint32_t id,const std::string &text) {
- char field[60]={};strncpy(field,text.c_str(),sizeof field-1);
- TraceRec rec={};rec.type=10;rec.a=id;memcpy(&rec.t0,field,32);memcpy(&rec.b,field+32,28);tracePush(rec);
-}
-static void sampleEmitTrace(uint32_t &consumed) {
- static std::unordered_map<uint64_t,uint32_t> addressId;
- static std::unordered_map<std::string,uint32_t> nameId;
- static std::vector<std::pair<uint32_t,std::string>> defined;   // every definition, repeated every 15 s: the writer drops the oldest records when the ring laps
- static uint64_t definedAt=0;
- const uint32_t head=gSampleHead.load();
- if(head-consumed>8000)consumed=head-8000;
- auto identify=[&](uint64_t address)->uint32_t {
-  auto cached=addressId.find(address);if(cached!=addressId.end())return cached->second;
-  Dl_info info={};char text[256];
-  if(dladdr((const void *)address,&info)){
-   const char *image=info.dli_fname?strrchr(info.dli_fname,'/'):NULL;image=image?image+1:(info.dli_fname?info.dli_fname:"?");
-   if(info.dli_sname)snprintf(text,sizeof text,"%s`%s",image,info.dli_sname);
-   else snprintf(text,sizeof text,"%s`+0x%llx",image,(unsigned long long)(address-(uint64_t)info.dli_fbase));
-  } else snprintf(text,sizeof text,"?");
-  auto found=nameId.find(text);
-  if(found!=nameId.end())return addressId[address]=found->second;
-  uint32_t id=(uint32_t)nameId.size()+1;
-  if(id>0xfffe)return addressId[address]=0xffff;
-  nameId[text]=id;
-  defined.push_back({id,text});
-  emitDefinition(id,text);
-  return addressId[address]=id;
- };
- const uint64_t now=nowUs();
- if(now-definedAt>=15000000ull) {
-  definedAt=now;
-  for(auto &entry:defined)emitDefinition(entry.first,entry.second);
- }
- while(consumed<head) {
-  const StackSample sample=gSamples[consumed%8192];++consumed;
-  uint32_t ids[8]={};
-  for(unsigned i=0;i<8 && sample.frames[i];i++)ids[i]=identify(sample.frames[i]);
-  TraceRec rec={};rec.type=9;rec.t0=sample.us;rec.t1=sample.gap;
-  rec.a=ids[0]|ids[1]<<16;rec.b=ids[2]|ids[3]<<16;rec.c=ids[4]|ids[5]<<16;rec.d=ids[6]|ids[7]<<16;
-  tracePush(rec);
- }
-}
 /* The process's slowest pass and its pass total, for a line of the kernel log: "R pass <us> us <w>x<h> mode <m> fmt <f> draws <d> flags <x>
  * swap <s> | <passes> passes <total> us". Zero characters before any pass with GPU times was recorded. */
 extern "C" size_t nmb_slowest_pass(char *out,size_t size) {
@@ -400,20 +380,22 @@ extern "C" size_t nmb_slowest_pass(char *out,size_t size) {
  return n>0?(size_t)n:0;
 }
 // The runtime loads Turnip after this process may have started; its handle is local to it, so the exported setter is found by the path.
-static void nbForwardPriority(uint32_t foreground,uint32_t background) {
+static bool nbForwardPriority(uint32_t foreground,uint32_t background) {
  typedef bool (*SetPriority)(uint32_t,uint32_t);
  static std::atomic<SetPriority> setter{nullptr};
  SetPriority fn=setter.load();
  if(!fn) {
-  if(gLoaderPath.empty())return;
+  if(gLoaderPath.empty())return false;
   void *turnip=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD);
-  if(!turnip)return;
+  if(!turnip)return false;
   fn=(SetPriority)dlsym(turnip,"tu_darwin_set_priority");
-  if(!fn)return;
+  dlclose(turnip);
+  if(!fn)return false;
   setter.store(fn);
  }
  gAskCount.fetch_add(1);
- if(fn(foreground,background))gAskSent.fetch_add(1);
+ if(!fn(foreground,background))return false;
+ gAskSent.fetch_add(1);gAskFg.store(foreground);gAskBg.store(background);return true;
 }
 // A note for the kernel's log (Turnip's tu_darwin_note, NativeAdrenoMethodNote): the board's export writes it as a row of kernel.rings.txt, the one
 // place a process that has no file of its own (a sandboxed extension) can leave more than its 63-character text row. Kind 1 is a slow render pass
@@ -456,11 +438,12 @@ static void traceStartWriter() {
  static const bool render=!strcmp(getprogname(),"backboardd");
  bool expected=false;
  if(!gTraceStarted.compare_exchange_strong(expected,true))return;
+ installDispatchTrace();
  std::thread([]{
   pthread_setname_np("frame-trace");
   int fd=-1;
   static const char *const paths[]={"/private/var/mobile/Library/Caches/com.apple.backboardd/m2v/frames.trace","/private/var/root/Library/Caches/com.apple.backboardd/m2v/frames.trace"};
-  uint32_t written=0,sampled=0;
+  uint32_t written=0;
   struct PassRec {uint64_t ns;uint32_t seq;uint16_t width,height;uint8_t mode,colors,flags,swap;uint16_t draws,format;uint32_t kpx;uint64_t gpuBegin,gpuEnd;uint16_t fsInstrs,fsTex,fsSy,fsSs;int8_t fsWaves,fsRegs;uint8_t samples,ds;uint32_t bandwidth,verts,fsHash;};
   struct SubRec {uint64_t ns;uint32_t seq,fence,syncWaitUs,callUs,spaceWaitUs;uint16_t busy;uint8_t chunks,buffers;};
   static_assert(sizeof(PassRec)==72 && sizeof(SubRec)==32,"turnip ring records");
@@ -473,7 +456,6 @@ static void traceStartWriter() {
   bool header=false;
   for(;;) {
    usleep(250000);
-   if(render)sampleEmitTrace(sampled);
    if(render && fd<0)for(const char *path:paths){fd=open(path,O_WRONLY|O_CREAT|O_TRUNC,0644);if(fd>=0)break;}
    if(render && fd<0)continue;
    if(!turnip && !gLoaderPath.empty()) {   // the runtime loads Turnip after this thread may have started
@@ -625,6 +607,17 @@ static char gFirstProblem[200];
 void (*native_bridge_metal_problem_hook)(const char *);
 // Shader priming's thread: its refusals (a vertex function primed without the vertex descriptor its app gives it) are counted, not
 // reported, so the first problem and the last ones stay the clients' own.
+// Process-local evidence in a diagnostic boot, carried in the existing kernel text channel.
+// Only the selected client emits these notifications. They do not schedule GPU work.
+static bool iconMetalTrace() {
+ return frameTraceOn() && gFrameTransport && !strcmp(getprogname(), "iconservicesagent");
+}
+static void iconMetalText(const char *line) {
+ NativeGpuTraceRecord rec{};
+ rec.event=GpuTraceProblem;
+ strlcpy((char *)&rec.value[1],line,sizeof(rec.value)-sizeof(rec.value[0]));
+ (void)gFrameTransport(NativeGpuTraceMethod,&rec,sizeof(rec));
+}
 static thread_local bool tQuietProblems;
 extern "C" void native_bridge_metal_quiet_problems(bool quiet) {tQuietProblems=quiet;}
 // Row L of the kernel log: a pipeline creation. Words: 0 flags (1 made, 2 compute), 1 microseconds it took, 2 when (microseconds since boot,
@@ -660,6 +653,15 @@ static void noteProblem(NSString *what) {
   if(strcmp(line,gFirstProblem)) {
    memcpy(gFirstProblem,line,sizeof line);
    if(native_bridge_metal_problem_hook)native_bridge_metal_problem_hook(gFirstProblem);
+  }
+ }
+ // With sheng-gpu-trace=1 each distinct refusal text reaches the kernel GPU ring (event 65, 88 characters a part), for the processes
+ // whose crash follows a nil Metal object (iconservicesagent in untagged-102cb4a069).
+ if(frameTraceOn() && gFrameTransport) {
+  const char *text=what.UTF8String?:"?";const size_t length=strlen(text);
+  for(uint64_t part=0;part<2 && part*88<length;++part) {
+   NativeGpuTraceRecord rec{};rec.event=GpuTraceProblem;rec.value[0]=part;
+   strncpy((char *)&rec.value[1],text+part*88,88);(void)gFrameTransport(NativeGpuTraceMethod,&rec,sizeof(rec));
   }
  }
  memcpy(gLastProblems[1],gLastProblems[0],sizeof gLastProblems[0]);
@@ -1053,9 +1055,10 @@ static const bool gCountsSurfaceUse=!strcmp(getprogname(),"backboardd");
 static std::atomic<uint64_t> gNoCopyAll,gNoCopyMade,gNoCopyReleased,gSurfaceImportsMade,gSurfaceImportsReleased;
 static void releaseBlock(void *context,void *pointer,uint64_t length) {
  gNoCopyReleased++;
+ DetailSpan timing(6,(uintptr_t)pointer,blockInvoke((__bridge id)context),true);
  void (^deallocator)(void *,NSUInteger)=(__bridge_transfer void (^)(void *,NSUInteger))context;deallocator(pointer,(NSUInteger)length);
 }
-static void releaseSurface(void *context,void *,uint64_t) {gSurfaceImportsReleased++;CFRelease((IOSurfaceRef)context);}
+static void releaseSurface(void *context,void *,uint64_t) {DetailSpan timing(7,(uintptr_t)context);gSurfaceImportsReleased++;CFRelease((IOSurfaceRef)context);}
 @implementation NBBuffer
 - (id<MTLHeap>)heap {return _parentHeap;}
 - (NSUInteger)heapOffset {return nmb_buffer_heap_offset(_handle);}
@@ -1064,6 +1067,7 @@ static void releaseSurface(void *context,void *,uint64_t) {gSurfaceImportsReleas
  if(!nmb_buffer_make_aliasable(_handle))NBLOG(@"native-metal: buffer makeAliasable refused: %@",lastError());
 }
 - (void)dealloc {
+ DetailSpan timing(4,(uintptr_t)_handle);
  nmb_buffer_release(_handle);
 }
 - (NSUInteger)length {return nmb_buffer_length(_handle);}
@@ -1287,7 +1291,7 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
  const uint64_t s=_descriptor.swizzle;
  return MTLTextureSwizzleChannelsMake((MTLTextureSwizzle)(s&255),(MTLTextureSwizzle)((s>>8)&255),(MTLTextureSwizzle)((s>>16)&255),(MTLTextureSwizzle)((s>>24)&255));
 }
-- (void)dealloc {nmb_texture_release(_handle);if(_surface){if(_counted)IOSurfaceDecrementUseCount(_surface);CFRelease(_surface);}}
+- (void)dealloc {DetailSpan timing(5,(uintptr_t)_handle);nmb_texture_release(_handle);if(_surface){if(_counted)IOSurfaceDecrementUseCount(_surface);CFRelease(_surface);}}
 - (void)countUse {if(_surface && !_counted && gCountsSurfaceUse){IOSurfaceIncrementUseCount(_surface);_counted=YES;}}
 - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
 - (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:_descriptor.format);}
@@ -1391,8 +1395,8 @@ static constexpr bool kSurfaceFlush=true;
 #endif
 // Diagnostic: while /private/var/ngpu/debug/no-surface-flush exists when the process starts, no surface is flushed here either.
 static const bool gSkipSurfaceFlush=access("/private/var/ngpu/debug/no-surface-flush",F_OK)==0;
-static void flushSurfaces(NSMutableSet *surfaces) {
- if(!kSurfaceFlush || !surfaces.count || gSkipSurfaceFlush)return;
+static uint64_t flushSurfaces(NSMutableSet *surfaces) {
+ if(!kSurfaceFlush || !surfaces.count || gSkipSurfaceFlush)return 0;
  std::vector<std::pair<uintptr_t,size_t>> ranges;
  ranges.reserve(surfaces.count);
  for(NBTexture *texture in surfaces)if(texture.surface)
@@ -1400,11 +1404,13 @@ static void flushSurfaces(NSMutableSet *surfaces) {
  std::sort(ranges.begin(),ranges.end());
  const auto last=std::unique(ranges.begin(),ranges.end());
  gSurfaceFlushDuplicates+=(uint64_t)(ranges.end()-last);
+ uint64_t flushed=0;
  for(auto it=ranges.begin();it!=last;++it) {
   const uint64_t began=nowUs();
   sys_dcache_flush(reinterpret_cast<void *>(it->first),it->second);
-  gSurfaceFlushBytes+=it->second;gTimeSurfaceFlush.add(began);
+  gSurfaceFlushBytes+=it->second;gTimeSurfaceFlush.add(began);flushed+=it->second;
  }
+ return flushed;
 }
 static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) {
  NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
@@ -1523,7 +1529,7 @@ static void noteUnalignedTexture(MTLTextureDescriptor *d,NSUInteger offset,NSUIn
  }
  return result;
 }
-- (void)dealloc {if(_handle)nmb_function_release(_handle);}
+- (void)dealloc {DetailSpan timing(8,(uintptr_t)_handle);if(_handle)nmb_function_release(_handle);}
 // _MTLFunction's bitCodeHash (32 bytes), read by the stitched-library path (createStitchingScriptHash): a digest naming this function
 // object, its name and a serial no other function in the process has.
 - (const void *)bitCodeHash {
@@ -1589,7 +1595,7 @@ static std::string quartzCoreCallers();
 static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name);
 static bool forEachLibraryEntry(NBLibrary *library,const std::function<bool(const std::string &,int)> &visit);
 @implementation NBLibrary
-- (void)dealloc {nmb_library_release(_handle);}
+- (void)dealloc {DetailSpan timing(9,(uintptr_t)_handle);nmb_library_release(_handle);}
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values error:(NSError **)error {
  return [self nb_newFunctionWithName:name constantValues:values zeroRest:NO error:error];
 }
@@ -1776,7 +1782,7 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
 @property(nonatomic) NmbComputePipeline *handle;
 @end
 @implementation NBComputePipeline
-- (void)dealloc {nmb_compute_pipeline_release(_handle);}
+- (void)dealloc {DetailSpan timing(10,(uintptr_t)_handle);nmb_compute_pipeline_release(_handle);}
 - (NSUInteger)maxTotalThreadsPerThreadgroup {return nmb_compute_pipeline_max_threads(_handle);}
 - (NSUInteger)threadExecutionWidth {return nmb_compute_pipeline_execution_width(_handle);}
 @end
@@ -1786,7 +1792,7 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
 @property(nonatomic) uint32_t stateFormat;   // its colour 0 pixel format (the DF rows)
 @end
 @implementation NBRenderPipeline
-- (void)dealloc {nmb_render_pipeline_release(_handle);}
+- (void)dealloc {DetailSpan timing(11,(uintptr_t)_handle);nmb_render_pipeline_release(_handle);}
 // The threadgroup size a tile dispatch of this pipeline could use: the device's limit (no tile shaders are offered).
 - (NSUInteger)maxTotalThreadsPerThreadgroup {
  uint64_t s[3]={};if(!nmb_device_max_threads_per_threadgroup(gDevice,s))return 0;
@@ -1800,7 +1806,7 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
 @implementation NBSampler {
  NSMutableDictionary<NSString *,NBSampler *> *_clamped;
 }
-- (void)dealloc {nmb_sampler_release(_handle);}
+- (void)dealloc {DetailSpan timing(12,(uintptr_t)_handle);nmb_sampler_release(_handle);}
 - (NSUInteger)pixelFormat {return MTLPixelFormatInvalid;}   // SPI: a sampler built from a plain descriptor names no format
 // This sampler with its LOD clamps replaced (a binding's lodMinClamp:lodMaxClamp:, which GFXBench's Car Chase uses): made once per pair
 // and kept, at most 64 pairs (a caller that varies them every draw starts over rather than growing without bound).
@@ -1823,7 +1829,7 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
 @property(nonatomic,copy) NSString *dumpInfo;   // NATIVE_METAL_DUMP_CB: its depth test and write
 @end
 @implementation NBDepthStencil
-- (void)dealloc {nmb_depth_stencil_release(_handle);}
+- (void)dealloc {DetailSpan timing(13,(uintptr_t)_handle);nmb_depth_stencil_release(_handle);}
 @end
 
 // ---- events and fences ----
@@ -1831,7 +1837,7 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
 @property(nonatomic) NmbEvent *handle;
 @end
 @implementation NBEvent
-- (void)dealloc {nmb_event_release(_handle);}
+- (void)dealloc {DetailSpan timing(14,(uintptr_t)_handle);nmb_event_release(_handle);}
 @end
 @interface NBSharedEvent : NBEvent
 @end
@@ -1866,11 +1872,11 @@ static void notified(void *context,uint64_t value) {
 @property(nonatomic) NmbFence *handle;
 @end
 @implementation NBFence
-- (void)dealloc {nmb_fence_release(_handle);}
+- (void)dealloc {DetailSpan timing(15,(uintptr_t)_handle);nmb_fence_release(_handle);}
 @end
 
 // ---- command buffers and encoders ----
-@interface NBQueue : NBObject
+@interface NBQueue : NBObject {NBQueuePriorities::Request _priority;}
 @property(nonatomic) NmbQueue *handle;
 @property(atomic,strong) dispatch_queue_t completionQueue;   // SPI: where command buffers' handlers run (nil: the runtime's thread)
 @end
@@ -2091,6 +2097,7 @@ class EncodeBatch {
  std::vector<Chunk> chunks;
  size_t at=0;
 public:
+ uint64_t serial=0,enqueuedUs=0;
  size_t count=0;
  template<class F> void add(F &&work) {
   using Closure=std::decay_t<F>;
@@ -2129,6 +2136,22 @@ struct EncodeThread {
 };
 static thread_local bool tOnEncodeThread;
 static thread_local EncodeBatch *tBatch;
+// The encoding thread does the render server's frame work for CoreAnimation's render thread, so it runs at that thread's scheduling
+// policy and priority, as the work would on the render thread itself. Created at user-interactive QoS, it is a timeshare thread whose
+// priority decayed under its own load (47 to 37 in untagged-102cb4a069) and then waited runnable behind other P-core work: 53 of 78
+// samples during encoding calls of 30 ms or more were on a run queue. The first CoreAnimation thread that makes a command buffer is the
+// reference; a timeshare reference leaves the encoding thread as it is.
+static std::atomic<pthread_t> gEncodeReference{nullptr};
+static void encodeAdoptReference() {
+ static bool adopted=false;
+ if(adopted)return;
+ const pthread_t reference=gEncodeReference.load(std::memory_order_acquire);
+ if(!reference)return;
+ adopted=true;
+ int policy=SCHED_OTHER;sched_param param{};
+ if(pthread_getschedparam(reference,&policy,&param) || policy==SCHED_OTHER)return;
+ (void)pthread_setschedparam(pthread_self(),policy,&param);
+}
 static EncodeThread &encodeThread() {
  static EncodeThread *thread=[]{
   EncodeThread *t=new EncodeThread;
@@ -2136,13 +2159,17 @@ static EncodeThread &encodeThread() {
   pthread_attr_set_qos_class_np(&attr,QOS_CLASS_USER_INTERACTIVE,0);
   pthread_create(&id,&attr,[](void *arg)->void * {
    EncodeThread &t=*(EncodeThread *)arg;tOnEncodeThread=true;
-   pthread_setname_np("native-metal-encode");
+   pthread_setname_np("native-metal-encode");traceThread(2);
    std::unique_lock<std::mutex> lock(t.lock);
    for(;;) {
     t.work.wait(lock,[&]{return !t.batches.empty();});
     EncodeBatch *batch=t.batches.front();t.batches.pop_front();
-    lock.unlock();
+    const uint32_t depth=(uint32_t)t.batches.size(),tasks=(uint32_t)batch->count;
+    lock.unlock();tEncodeBatchId=batch->serial;
+    encodeAdoptReference();
+    batchStage(batch->serial,2,batch->enqueuedUs,tasks,depth);
     @autoreleasepool {batch->run();}
+    batchStage(batch->serial,3,batch->enqueuedUs,tasks,depth);tEncodeBatchId=0;
     lock.lock();t.spare.push_back(batch);t.done++;t.idle.notify_all();
    }
    return nullptr;
@@ -2156,11 +2183,17 @@ static bool onEncodeQueue() {return tOnEncodeThread;}
 static void encodeFlush() {
  if(!tBatch || !tBatch->count)return;
  EncodeThread &t=encodeThread();
- {std::lock_guard<std::mutex> lock(t.lock);t.batches.push_back(tBatch);t.queued++;tBatch=nullptr;}
+ uint64_t serial,queuedUs;uint32_t tasks,depth;
+ {std::lock_guard<std::mutex> lock(t.lock);
+  tBatch->serial=serial=++t.queued;tBatch->enqueuedUs=queuedUs=nowUs();
+  tasks=(uint32_t)tBatch->count;depth=(uint32_t)t.batches.size();
+  t.batches.push_back(tBatch);tBatch=nullptr;
+ }
+ batchStage(serial,1,queuedUs,tasks,depth);
  t.work.notify_one();
 }
 // A closure takes what it uses by value (C arrays as std::array) or strongly (the objects whose handles it passes), as the call made it.
-template<class F> static void encodeLater(F &&work) {
+template<class F> static void encodeLaterRaw(F &&work) {
  if(!gEncodeThread || onEncodeQueue()){work();return;}
  if(!tBatch) {
   EncodeThread &t=encodeThread();
@@ -2178,7 +2211,27 @@ static void encodeDrain() {
  const uint64_t target=t.queued;
  t.idle.wait(lock,[&]{return t.done>=target;});
 }
-#define ENCODE(...) encodeLater([=]{__VA_ARGS__;})
+template<class F> struct TracedEncodeCall {
+ std::optional<F> work;const char *label;uint32_t line;uint64_t id,command,parent,queued;
+ void operator()() {
+  DetailCommandScope scope(command);const uint64_t began=nowUs();
+  (*work)();const uint64_t ran=nowUs();
+  if(ran-began>=250) {
+   detailDefinition((uintptr_t)label,label);
+   detailPoint(id,1,2,command,tEncodeBatchId,(uintptr_t)label,began,parent,queued,line,ran);
+  }
+  const uint64_t releasing=nowUs();work.reset();
+  const uint64_t released=nowUs();
+  if(released-releasing>=250)detailPoint(id,2,2,command,tEncodeBatchId,(uintptr_t)label,releasing,parent,queued,line,released);
+ }
+};
+template<class F> static void encodeLater(F &&work,const char *label,uint32_t line,uint64_t command) {
+ if(!diagOn()){encodeLaterRaw(std::forward<F>(work));return;}
+ using Closure=std::decay_t<F>;
+ encodeLaterRaw(TracedEncodeCall<Closure>{std::optional<Closure>(std::forward<F>(work)),label,line,
+                ++gDetailSequence,command,tDispatchItem,nowUs()});
+}
+#define ENCODE(...) encodeLater([=]{__VA_ARGS__;},__func__,__LINE__,diagOn()?encodeCommandOf(self):0)
 // Held while a resource wait reads an in-flight command buffer's runtime handle and while a locally refused command buffer frees it.
 static std::mutex gRuntimeHandleLock;
 static void waitForResource(id resource) {
@@ -2235,10 +2288,15 @@ static void writeDrawStats() {
  }
  fclose(f);
 }
+static uint64_t encodeCommandOf(id object) {
+ if([object isKindOfClass:[NBCommandBuffer class]])return ((NBCommandBuffer *)object)->traceNumber;
+ if([object isKindOfClass:[NBEncoder class]])return ((NBEncoder *)object).commandBuffer->traceNumber;
+ return 0;
+}
 @implementation NBEncoder {
  std::unique_ptr<DrawStateNote> _drawNote;
 }
-- (void)dealloc {if(_handle)nmb_encoder_discard(_handle);}
+- (void)dealloc {DetailSpan timing(16,(uintptr_t)_handle);if(_handle)nmb_encoder_discard(_handle);}
 // A setter of `kind` at `key` (UINT32_MAX: one not compared) binding `object` with `value`, for the draw-stats tally.
 - (void)noteState:(uint32_t)kind key:(uint32_t)key object:(const void *)object value:(uint64_t)value {
  if(!_drawNote)_drawNote.reset(new DrawStateNote);
@@ -3009,10 +3067,10 @@ static char kUserDictionaryKey;
 - (void)setResponsibleTaskIDs:(const void *)ids count:(NSUInteger)count {(void)ids;(void)count;}
 - (instancetype)init {
  if((self=[super init])){_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
- if(self){traceNumber=++gFrameNumber;if(frameTraceOn())_traceUsage=[NSMutableDictionary dictionary];createdUs=nowUs();createCpu=threadCpuUs();createTid=threadIdLow();earlyEligible=onRenderServerThread();sampleWindowOpen();}
+ if(self){traceNumber=++gFrameNumber;if(frameTraceOn())_traceUsage=[NSMutableDictionary dictionary];createdUs=nowUs();createCpu=threadCpuUs();createTid=threadIdLow();earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
  return self;
 }
-- (void)dealloc {nmb_command_buffer_release(_handle);}
+- (void)dealloc {DetailSpan timing(17,(uintptr_t)_handle);nmb_command_buffer_release(_handle);}
 - (void)traceTexture:(NBTexture *)texture usage:(uint32_t)usage {
  if(!frameTraceOn() || !texture)return;
  NSValue *key=[NSValue valueWithPointer:texture.handle];_traceUsage[key]=@([_traceUsage[key] unsignedIntValue]|usage);
@@ -3199,6 +3257,12 @@ static char kUserDictionaryKey;
   }
   frameEvent(33,traceNumber,_dumpPasses,attachmentIndex,(uintptr_t)texture.handle,(uintptr_t)out.texture,
       (uintptr_t)out.resolve_texture,a.texture.sampleCount,texture.descriptor.samples,a.loadAction,a.storeAction,out.load,out.store);
+  if(diagOn()) {
+   TraceRec rec{};rec.type=16;rec.t0=nowUs();rec.t1=traceNumber;rec.t2=(uintptr_t)out.texture;rec.t3=(uintptr_t)out.resolve_texture;
+   rec.a=_dumpPasses;rec.b=attachmentIndex;rec.c=(uint32_t)out.load|((uint32_t)out.store<<8)|((uint32_t)texture.descriptor.samples<<16);
+   rec.d=(uint32_t)a.texture.pixelFormat;rec.tid=(uint32_t)texture.width;rec.cpu0=texture.height;
+   rec.cpu1=texture.surface?IOSurfaceGetID(texture.surface):0;rec.tid2=(uint32_t)a.texture.sampleCount;tracePush(rec);
+  }
   frameEvent(34,traceNumber,_dumpPasses,attachmentIndex,(uintptr_t)[(NBTexture *)a.resolveTexture handle],
       a.texture.pixelFormat,a.resolveTexture.pixelFormat,texture.descriptor.swizzle,resolveCopies.size(),
       singleSample(),a.level,a.slice,a.depthPlane);
@@ -3268,15 +3332,20 @@ static char kUserDictionaryKey;
 }
 // After completion (or a refusal): invalidate the CPU's view of imported surfaces, then completed handlers, once.
 - (void)finish {
- flushSurfaces(_surfaces);
+ DetailCommandScope commandScope(traceNumber);
+ frontStage(traceNumber,self.commitIndex,8);
+ const uint64_t flushed=flushSurfaces(_surfaces);
+ frontStage(traceNumber,self.commitIndex,9,flushed,(uint32_t)_surfaces.count);
  [self tracePhase:3];
  if(!self.failedLocally && self.status==MTLCommandBufferStatusCompleted)captureFrameSurfaces(self);
  // Actual GPU completion (or a local refusal that never submitted) is the
  // release point. A retained completed command must not pin every old frame.
+ frontStage(traceNumber,self.commitIndex,10);
  [_surfaces removeAllObjects];[_resourceOwners removeAllObjects];
  @synchronized(gInFlight){[gInFlight removeObject:self];}
  // Surfaces this command buffer kept alive may now have no other owner: their held imports go.
  trimHeldImports(false);
+ frontStage(traceNumber,self.commitIndex,11);
  // A local refusal never reaches the runtime's completion: its runtime command buffer, which holds every resource its encoders
  // recorded, goes now, as Metal releases a failed command buffer's resources once it completes with its error, however long the
  // caller keeps the command buffer object. Every later answer of it is the frontend's (failedLocally).
@@ -3306,18 +3375,22 @@ static char kUserDictionaryKey;
  // The runtime reports Vulkan's DeviceLost as Metal's code 11 (see -error).
  const bool lost=!self.failedLocally && nmb_command_buffer_metal_error_code(_handle)==11;
  void (^run)(void)=^{
-  for(MTLCommandBufferHandler block in completedHandlers)block((id<MTLCommandBuffer>)self);
+  frontStage(self->traceNumber,self.commitIndex,12);
+  DetailCommandScope commandScope(self->traceNumber);
+  for(MTLCommandBufferHandler block in completedHandlers){DetailSpan timing(3,(uintptr_t)(__bridge void *)block,blockInvoke(block),true);block((id<MTLCommandBuffer>)self);}
+  frontStage(self->traceNumber,self.commitIndex,13);
   dispatch_group_leave(self->_handlers);
   if(lost)endRenderServerAfterGpuLoss();
  };
  dispatch_queue_t queue=_queue.completionQueue;
  if(queue)dispatch_async(queue,run);else run();
+ frontStage(traceNumber,self.commitIndex,14);
 }
 - (void)commit {
  if(self.committed){NBLOG(@"native-metal: commit twice");return;}
  self.committed=YES;
  self.committedUs=nowUs();
- commitCpu=threadCpuUs();commitTid=threadIdLow();sampleWindowClose();
+ commitCpu=threadCpuUs();commitTid=threadIdLow();
  {
   std::lock_guard<std::mutex> lock(gCommitLock);
   // Assign once under the same lock as publication. A concurrent commit cannot reuse this index.
@@ -3328,21 +3401,28 @@ static char kUserDictionaryKey;
  dispatch_group_enter(_handlers);
  dispatch_group_enter(_schedulingHandlers);
  @synchronized(gInFlight){[gInFlight addObject:self];}
+ frontStage(traceNumber,self.commitIndex,2);
  ENCODE([self submit]);
  encodeFlush();
 }
 // The runtime's half of a commit, on the encoding thread after the command buffer's encoders.
 - (void)submit {
+ DetailCommandScope commandScope(traceNumber);
+ frontStage(traceNumber,self.commitIndex,3);
  [self tracePhase:1];
  if(!self.encodeFailure) {
-  flushSurfaces(_surfaces);
+  frontStage(traceNumber,self.commitIndex,4);
+  const uint64_t flushed=flushSurfaces(_surfaces);
+  frontStage(traceNumber,self.commitIndex,5,flushed,(uint32_t)_surfaces.count);
   if(gLogTextures)dumpSurfacesOnce(_surfaces,_resourceOwners);
   for(WatchedSource &source:watched){source.hash=hashSource(source.bytes,source.length);gSourcesWatched[source.surface]++;}
   // Completion owns this reference; the runtime orders the non-owning scheduled callback before it.
   void *context=(__bridge_retained void *)self;
   const uint64_t appIndex=self.dumpReadback?0:gAppCommits.fetch_add(1)+1;
+  frontStage(traceNumber,self.commitIndex,6);
   if(nmb_command_buffer_on_completed(_handle,completed,context) &&
      nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle)) {
+   frontStage(traceNumber,self.commitIndex,7);
    const auto range=dumpRange();
    self.submitted=YES;
    if(appIndex && range.first && appIndex>=range.first && appIndex<(uint64_t)range.first+range.second)dumpReadback(self,appIndex);
@@ -3410,6 +3490,18 @@ static void scheduled(void *context) {[(__bridge NBCommandBuffer *)context didSc
 static void completed(void *context) {
  gCompleted++;
  NBCommandBuffer *commandBuffer=(__bridge_transfer NBCommandBuffer *)context;
+ if(iconMetalTrace() && !commandBuffer.failedLocally &&
+    (commandBuffer->encodedWork.draws || commandBuffer->encodedWork.dispatches)) {
+  static std::atomic<unsigned> sampled{0};
+  if(sampled.load(std::memory_order_relaxed)<8 && sampled.fetch_add(1,std::memory_order_relaxed)<8) {
+   const auto &work=commandBuffer->encodedWork;
+   char text[88];
+   snprintf(text,sizeof(text),"metal-work cb=%u st=%llu pass=%u draw=%u dispatch=%u px=%llu",
+     (unsigned)commandBuffer.commitIndex,(unsigned long long)nmb_command_buffer_status(commandBuffer.handle),
+     work.passes,work.draws,work.dispatches,(unsigned long long)work.pixels);
+   iconMetalText(text);
+  }
+ }
  {
   const uint64_t took=nowUs()-commandBuffer.committedUs;
   {
@@ -3448,7 +3540,19 @@ static void completed(void *context) {
 }
 
 @implementation NBQueue
-- (void)dealloc {nmb_queue_release(_handle);}
+- (instancetype)init {
+ if((self=[super init])) {
+  std::lock_guard<std::mutex> lock(gPriorityLock);
+  gQueuePriorities.add(_priority);auto p=gQueuePriorities.aggregate();nbForwardPriority(p.foreground,p.background);
+ }
+ return self;
+}
+- (void)dealloc {
+ DetailSpan timing(18,(uintptr_t)_handle);
+ nmb_queue_release(_handle);
+ std::lock_guard<std::mutex> lock(gPriorityLock);
+ gQueuePriorities.remove(_priority);auto p=gQueuePriorities.aggregate();nbForwardPriority(p.foreground,p.background);
+}
 - (id<MTLCommandBuffer>)commandBuffer {
  NmbCommandBuffer *handle=nmb_command_buffer_new(_handle);
  if(!handle){NBLOG(@"native-metal: commandBuffer refused: %@",lastError());return nil;}
@@ -3457,28 +3561,20 @@ static void completed(void *context) {
 - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences {return [self commandBuffer];}
 - (void)setSubmissionQueue:(dispatch_queue_t)queue {(void)queue;}   // submission happens on the caller's thread here
 // setCompletionQueue: is the property's setter.
-// A process's queues share one hardware queue here, so what a queue asks for is given to the driver for the whole process (the most urgent
-// request of any of its queues stands: tu_darwin_set_priority); the answer stays NO, as callers have always got it. What a process asks
-// for is logged once (the render server's queue is the one CoreAnimation raises) and counted in the process's text row.
-- (BOOL)setGPUPriority:(NSUInteger)priority {
- static std::atomic<bool> told{false};
- if(!told.exchange(true))NBLOG(@"native-metal: setGPUPriority:%lu (given to the driver for the process)",(unsigned long)priority);
- gAskFg.store((uint32_t)priority);
- nbForwardPriority((uint32_t)priority,0xffffffffu);
- frameEvent(55,(uintptr_t)_handle,priority,0,gAskFg.load(),gAskBg.load(),0);
- return NO;   // as before: the answer callers have always got
+// Forward the current aggregate for this process's shared Vulkan queue.
+- (BOOL)updatePriority:(NSUInteger)value background:(BOOL)background {
+ if(value>5 || !NBQueuePriorities::valid((uint32_t)value,background))return NO;
+ std::lock_guard<std::mutex> lock(gPriorityLock);
+ const auto old=_priority;gQueuePriorities.remove(old);
+ if(background)_priority.background=(uint32_t)value;else _priority.foreground=(uint32_t)value;
+ gQueuePriorities.add(_priority);const auto effective=gQueuePriorities.aggregate();
+ if(nbForwardPriority(effective.foreground,effective.background))return YES;
+ gQueuePriorities.remove(_priority);_priority=old;gQueuePriorities.add(old);return NO;
 }
-- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority {
- static std::atomic<bool> told{false};
- if(!told.exchange(true))NBLOG(@"native-metal: setBackgroundGPUPriority:%lu (given to the driver for the process)",(unsigned long)priority);
- gAskBg.store((uint32_t)priority);
- nbForwardPriority(0xffffffffu,(uint32_t)priority);
- frameEvent(55,(uintptr_t)_handle,priority,1,gAskFg.load(),gAskBg.load(),0);
- return NO;
-}
-// What a new Metal queue reports (MTLIOAccelCommandQueue: normal 1, background 3). RenderBox and Core Image read both before any frame.
-- (NSUInteger)getGPUPriority {return 1;}
-- (NSUInteger)getBackgroundGPUPriority {return 3;}
+- (BOOL)setGPUPriority:(NSUInteger)priority {return [self updatePriority:priority background:NO];}
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority {return [self updatePriority:priority background:YES];}
+- (NSUInteger)getGPUPriority {std::lock_guard<std::mutex> lock(gPriorityLock);return _priority.foreground;}
+- (NSUInteger)getBackgroundGPUPriority {std::lock_guard<std::mutex> lock(gPriorityLock);return _priority.background;}
 - (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)d {(void)d;return [self commandBuffer];}
 @end
 
@@ -3975,7 +4071,7 @@ static bool dvmBlockFormat(MTLPixelFormat format, NSUInteger &bytes, NSUInteger 
  if((self=[super init])){_bytes=bytes;_length=length;_deallocator=[deallocator copy];}
  return self;
 }
-- (void)dealloc {if(_deallocator)_deallocator(_bytes,_length);}
+- (void)dealloc {DetailSpan timing(21,(uintptr_t)_bytes,blockInvoke(_deallocator),true);if(_deallocator)_deallocator(_bytes,_length);}
 @end
 static char dvmMemoryReleaseKey;
 
@@ -3985,7 +4081,7 @@ static char dvmMemoryReleaseKey;
 @property(nonatomic) MTLHeapType heapType;
 @end
 @implementation NBHeap
-- (void)dealloc {nmb_heap_release(_handle);}
+- (void)dealloc {DetailSpan timing(19,(uintptr_t)_handle);nmb_heap_release(_handle);}
 - (NSUInteger)size {return nmb_heap_size(_handle);}
 - (NSUInteger)usedSize {return nmb_heap_used_size(_handle);}
 - (NSUInteger)currentAllocatedSize {return nmb_heap_allocated_size(_handle);}
@@ -4104,7 +4200,7 @@ static bool computeDescriptor(MTLComputePipelineDescriptor *d,NmbComputePipeline
 @property(nonatomic) NmbBinaryArchive *handle;
 @end
 @implementation NBBinaryArchive
-- (void)dealloc {nmb_binary_archive_release(_handle);}
+- (void)dealloc {DetailSpan timing(20,(uintptr_t)_handle);nmb_binary_archive_release(_handle);}
 - (NSUInteger)options {return 0;}
 - (BOOL)addRenderPipelineFunctionsWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error {
  auto *p=new NBRenderDescriptor();
@@ -4222,6 +4318,7 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
 }
 - (id<MTLCommandQueue>)newCommandQueue {
  NmbQueue *handle=nmb_queue_new(gDevice);if(!handle)return nil;
+ if(iconMetalTrace()) {static std::atomic<bool> seen{false};if(!seen.exchange(true))iconMetalText("metal-queue allocated from client MTLDevice");}
  NBQueue *queue=[NBQueue new];queue.handle=handle;return (id<MTLCommandQueue>)queue;
 }
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)d {
@@ -4276,6 +4373,7 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
 - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)count {
  NmbQueue *handle=nmb_queue_new_with_max_command_buffer_count(gDevice,count);
  if(!handle){NBLOG(@"native-metal: command queue refused: %@",lastError());return nil;}
+ if(iconMetalTrace()) {static std::atomic<bool> seen{false};if(!seen.exchange(true))iconMetalText("metal-queue allocated from client MTLDevice");}
  NBQueue *queue=[NBQueue new];queue.handle=handle;return (id<MTLCommandQueue>)queue;
 }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
@@ -4731,6 +4829,11 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
   for(const auto &c:conformances){Class k=objc_getClass(c[0]);Protocol *pr=objc_getProtocol(c[1]);if(k&&pr)class_addProtocol(k,pr);}}
  objc_registerClassPair(cls);
  gDeviceObject=[cls new];
+ if(gDeviceObject && iconMetalTrace()) {
+  char text[88];
+  snprintf(text,sizeof(text),"metal-device %s reg=%llx %.42s",class_getName(cls),(unsigned long long)registryID,name);
+  iconMetalText(text);
+ }
  return gDeviceObject;
 }
 

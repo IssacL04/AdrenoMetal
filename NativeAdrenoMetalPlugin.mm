@@ -23,6 +23,8 @@
 #include <libkern/OSCacheControl.h>
 #include <objc/message.h>
 #include "NativeAdrenoUserTest.h"
+#include "NativeTurnipSwapTest.h"
+#include "NativeGpuTrace.h"
 #include "NativeMetalBridgePhase.h"
 #include "CacheExport.h"
 #include "PrimeShaders.h"
@@ -327,9 +329,11 @@ static id deviceForPort(unsigned port) {
         // sheng-diag=1 turns on every diagnostic of the GPU stack in this process: the frontend's frame trace, Turnip's pass stamps and
         // submission ring, the runtime's stage ring, and in the render server the status and telemetry lines. Without it none of them runs.
         if (bootArgSet("sheng-diag=1") || bootArgSet("sheng-gpu-trace=1")) setenv("SHENG_DIAG", "1", 1);
-        if (bootArgSet("sheng-gpu-trace=1")) setenv("SHENG_GPU_TRACE", "1", 1);
-        if (bootArgSet("sheng-gpu-pixels=1")) setenv("SHENG_GPU_PIXELS", "1", 1);
         else unsetenv("SHENG_DIAG");
+        if (bootArgSet("sheng-gpu-trace=1")) setenv("SHENG_GPU_TRACE", "1", 1);
+        else unsetenv("SHENG_GPU_TRACE");
+        if (bootArgSet("sheng-gpu-pixels=1")) setenv("SHENG_GPU_PIXELS", "1", 1);
+        else unsetenv("SHENG_GPU_PIXELS");
         // log-gpu=1: the GPU stack's log lines (NSLog, the pipeline journal); off without it.
         if (bootArgSet("log-gpu=1")) setenv("SHENG_LOG_GPU", "1", 1);
         else unsetenv("SHENG_LOG_GPU");
@@ -432,14 +436,9 @@ static id deviceForPort(unsigned port) {
                 pthread_detach(reader);
         }
 #endif
-        // On an iPad the render server's queue runs at a high GPU priority (CoreAnimation asks for it with setGPUPriority: when it makes
-        // its MetalContext). A Vulkan queue's priority is fixed when the device opens, before that call, so the render server asks the
-        // runtime for it here (patches/metal2vulkan/0012): where the host offers priorities, its frames no longer wait on the GPU behind
-        // an app's.
-        setenv("METAL2VULKAN_QUEUE_PRIORITY", "high", 0);
         // The runtime's creation log reports each VkPipeline making's time to the device's sink, which the telemetry's V row sums
         // (sheng-diag=1).
-        if (getenv("SHENG_DIAG")) setenv("METAL2VULKAN_LOG_PIPELINES", "1", 0);
+        unsetenv("METAL2VULKAN_LOG_PIPELINES");
         CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
         CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
         char candidates[6][512] = {};
@@ -582,6 +581,28 @@ static id deviceForPort(unsigned port) {
                 return nullptr;
             }, nullptr);
         pthread_attr_destroy(&attributes);
+        // The GMEM colour order test (NativeTurnipSwapTest.h), once, 20 s after the device is published: each result line goes to the
+        // kernel's GPU trace as a problem record (event 65).
+        if (bootArgSet("sheng-swaptest=1") && !strcmp(getprogname(), "backboardd")) {
+            pthread_t tester;
+            pthread_create(&tester, nullptr, [](void *) -> void * {
+                    sleep(20);
+                    char path[1024];
+                    if (!turnip::libraryPath(path, sizeof path)) return nullptr;
+                    void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+                    auto send = lib ? reinterpret_cast<bool (*)(uint32_t, const void *, uint32_t)>(dlsym(lib, "tu_darwin_frame_diagnostic"))
+                                    : nullptr;
+                    turnip::swaptest::run(path, [&](const char *text) {
+                        if (!send) return;
+                        NativeGpuTraceRecord record = {};
+                        record.event = GpuTraceProblem;
+                        strlcpy(reinterpret_cast<char *>(&record.value[1]), text, 11 * sizeof(uint64_t));
+                        send(NativeGpuTraceMethod, &record, sizeof record);
+                    });
+                    return nullptr;
+                }, nullptr);
+            pthread_detach(tester);
+        }
         gpu->mark(0x6803);
         return device;
     }
